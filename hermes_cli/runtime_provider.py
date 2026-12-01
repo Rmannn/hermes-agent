@@ -24,6 +24,7 @@ from agent.credential_pool import (  # custom_provider_pool_key_candidates is re
     custom_provider_pool_key_candidates, load_pool,
 )
 from agent.secret_scope import get_secret_str
+from hermes_cli.auth_zai_kimi import detect_key_routed_base_url
 from hermes_cli.auth import (  # resolve_external_process_provider_credentials is read via origin by runtime_provider_backends
     ACTUAL_LOCAL_NOAUTH_PLACEHOLDER, AuthError, DEFAULT_CODEX_BASE_URL, MODEL_RATE_LIMITED_CODE, DEFAULT_QWEN_BASE_URL, DEFAULT_XAI_OAUTH_BASE_URL,
     PROVIDER_REGISTRY, _agent_key_is_usable, _nous_inference_env_override, _qwen_base_url, format_auth_error, resolve_provider,
@@ -833,6 +834,9 @@ def _resolve_from_pool(provider: str, requested_provider: str, model_cfg: dict[s
     if picked is None:
         return None
     pool, entry = picked.pool, picked.entry
+    # Pool load never probes; a key-routed row is detected now, for a request, and the answer saved.
+    if routed_url := detect_key_routed_base_url(provider, entry, lambda: {"model": model_cfg}):
+        entry = pool.save_base_url(entry, routed_url)
     if credential_pool_matches_provider(pool, provider, base_url=_pool_entry_base_url(entry)):
         return _resolve_runtime_from_pool_entry(provider=provider, entry=entry, requested_provider=requested_provider,
                                                 model_cfg=model_cfg, pool=pool, target_model=target_model)

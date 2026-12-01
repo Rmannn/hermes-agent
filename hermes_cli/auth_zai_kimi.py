@@ -129,10 +129,42 @@ def detect_zai_endpoint(api_key: str, timeout: float = 8.0) -> Optional[dict[str
         pool.shutdown(wait=False)
 
 
+def _zai_key_hash(api_key: str) -> str:
+    return hashlib.sha256(api_key.encode()).hexdigest()[:16]
+
+
+def _zai_detections(state: dict) -> dict:
+    """Z.AI detection results by key hash. Each key has its own slot: a single shared slot made a
+    multi-key pool's keys evict each other and re-probe on every resolve. ``detected_endpoint`` is
+    the single slot older installs wrote; it is read as its key's entry."""
+    per_key = state.get("detected_endpoints")
+    detections = dict(per_key) if isinstance(per_key, dict) else {}
+    legacy = state.get("detected_endpoint")
+    if isinstance(legacy, dict) and legacy.get("key_hash"):
+        detections.setdefault(legacy["key_hash"], legacy)
+    return detections
+
+
+def _cached_zai_detection(state: dict, key_hash: str) -> Optional[dict]:
+    cached = _zai_detections(state).get(key_hash)
+    return cached if isinstance(cached, dict) and cached.get("base_url") else None
+
+
+def _cached_zai_base_url(api_key: str, default_url: str, env_override: str) -> str:
+    """``_resolve_zai_base_url`` without the probe: this key's cached detection, else *default_url*."""
+    from hermes_cli.auth import _load_auth_store, _load_provider_state
+    if env_override:
+        return env_override
+    if not api_key:
+        return default_url
+    cached = _cached_zai_detection(_load_provider_state(_load_auth_store(), "zai") or {}, _zai_key_hash(api_key))
+    return cached["base_url"] if cached else default_url
+
+
 def _resolve_zai_base_url(api_key: str, default_url: str, env_override: str) -> str:
     """Z.AI base URL by probing endpoints; an explicit GLM_BASE_URL always wins.
 
-    The detected endpoint is cached in provider state (auth.json) keyed on a hash of the API key so
+    The detected endpoint is cached in provider state (auth.json) under a hash of the API key so
     subsequent starts skip the probe.
     """
     from hermes_cli.auth import _auth_store_lock, _load_auth_store, _load_provider_state, _save_auth_store, _store_provider_state, detect_zai_endpoint
@@ -142,10 +174,9 @@ def _resolve_zai_base_url(api_key: str, default_url: str, env_override: str) -> 
     if not api_key:
         return default_url
 
-    key_hash = hashlib.sha256(api_key.encode()).hexdigest()[:16]
-    state = _load_provider_state(_load_auth_store(), "zai") or {}
-    cached = state.get("detected_endpoint")
-    known = cached.get("base_url") if isinstance(cached, dict) and cached.get("key_hash", "") == key_hash else ""
+    key_hash = _zai_key_hash(api_key)
+    cached = _cached_zai_detection(_load_provider_state(_load_auth_store(), "zai") or {}, key_hash)
+    known = cached["base_url"] if cached else ""
     if known and (cached.get("probe_order") == _ZAI_PROBE_ORDER or str(cached.get("endpoint_id", "")).startswith("coding-")
                   or float(cached.get("recheck_after") or 0) > time.time()):
         logger.debug("Z.AI: using cached endpoint %s", known)
@@ -179,7 +210,8 @@ def _resolve_zai_base_url(api_key: str, default_url: str, env_override: str) -> 
         with _auth_store_lock():
             auth_store = _load_auth_store()  # reload under lock to avoid overwriting concurrent changes
             state_under_lock = _load_provider_state(auth_store, "zai") or {}
-            state_under_lock["detected_endpoint"] = detected_endpoint
+            state_under_lock["detected_endpoints"] = {**_zai_detections(state_under_lock), key_hash: detected_endpoint}
+            state_under_lock.pop("detected_endpoint", None)  # migrated into detected_endpoints above
             # set_active=False: runs from credential-pool env seeding; must not flip active provider.
             _store_provider_state(auth_store, "zai", state_under_lock, set_active=False)
             _save_auth_store(auth_store)
@@ -196,6 +228,8 @@ KEY_ROUTED_BASE_URL_RESOLVERS = {
     "kimi-coding-cn": _resolve_kimi_base_url,
     "zai": _resolve_zai_base_url,
 }
+# The same answers without a network request: what pool load may apply.
+_CACHED_KEY_ROUTED_BASE_URL_RESOLVERS = {**KEY_ROUTED_BASE_URL_RESOLVERS, "zai": _cached_zai_base_url}
 
 
 def configured_model_base_url(provider: str, load_config: Callable[[], Optional[dict]]) -> str:
@@ -223,30 +257,52 @@ def env_key_base_url_resolver(provider: str, load_config: Callable[[], Optional[
     return resolve
 
 
-def repair_key_routed_pool_base_urls(provider: str, entries: list, load_config: Callable[[], Optional[dict]]) -> None:
-    """Re-route pool rows whose stored URL is only a snapshot of key routing, by their key, on load.
+def _key_routed_rows(provider: str, entries: list, load_config: Callable[[], Optional[dict]]) -> list:
+    """Rows of *entries* whose stored URL is only a snapshot of key routing.
 
     Kimi rows written before key routing existed, or by ``hermes auth add``, keep Moonshot's URL
     forever, and ``sk-kimi-`` keys 401 there (#5908). A Z.AI row stored at the registry default or a
-    generic endpoint may be a fallback picked while the Coding Plan endpoint was down; re-resolving
-    lets the detection cache decide when to probe again instead of pinning the wallet-billed
-    endpoint. A Coding Plan pick is a verdict and is kept, so it costs no probe. Any other stored URL
-    is the user's choice and stays, and so does the default while ``model.base_url`` routes it.
+    generic endpoint may be a fallback picked while the Coding Plan endpoint was down. A Coding Plan
+    pick is a verdict and is kept. Any other stored URL is the user's choice and stays, and so does
+    the default while ``model.base_url`` routes it.
     """
-    from hermes_cli.auth import PROVIDER_REGISTRY, provider_env_base_url
+    from hermes_cli.auth import PROVIDER_REGISTRY
     pconfig = PROVIDER_REGISTRY.get(provider)
-    resolve = KEY_ROUTED_BASE_URL_RESOLVERS.get(provider)
-    if pconfig is None or resolve is None:
-        return
-    default_url = pconfig.inference_base_url
-    routed = {"", default_url.rstrip("/")}
-    if resolve is _resolve_zai_base_url:
+    if pconfig is None or provider not in KEY_ROUTED_BASE_URL_RESOLVERS:
+        return []
+    routed = {"", pconfig.inference_base_url.rstrip("/")}
+    if provider == "zai":
         routed |= {ep[1].rstrip("/") for ep in ZAI_ENDPOINTS if not ep[0].startswith("coding-")}
     stale = [e for e in entries if e.access_token and str(e.base_url or "").rstrip("/") in routed]
-    if not stale or configured_model_base_url(provider, load_config):
+    return [] if not stale or configured_model_base_url(provider, load_config) else stale
+
+
+def repair_key_routed_pool_base_urls(provider: str, entries: list, load_config: Callable[[], Optional[dict]]) -> None:
+    """Re-route key-routed pool rows by their key on load, without a network request.
+
+    Pool load runs several times per turn and from the picker, so a Z.AI row only takes its key's
+    cached detection here; ``detect_key_routed_base_url`` probes when a request is made with it.
+    """
+    from hermes_cli.auth import PROVIDER_REGISTRY, provider_env_base_url
+    rows = _key_routed_rows(provider, entries, load_config)
+    if not rows:
         return
-    for entry in stale:
-        entry.base_url = resolve(entry.access_token, entry.base_url or default_url, provider_env_base_url(pconfig))
+    pconfig = PROVIDER_REGISTRY[provider]
+    resolve, env_url = _CACHED_KEY_ROUTED_BASE_URL_RESOLVERS[provider], provider_env_base_url(pconfig)
+    for entry in rows:
+        entry.base_url = resolve(entry.access_token, entry.base_url or pconfig.inference_base_url, env_url)
+
+
+def detect_key_routed_base_url(provider: str, entry, load_config: Callable[[], Optional[dict]]) -> Optional[str]:
+    """The URL a request with pool row *entry* should go to, probing Z.AI's endpoints when its key
+    has no cached detection; None when the row's stored URL stands."""
+    from hermes_cli.auth import PROVIDER_REGISTRY, provider_env_base_url
+    if not _key_routed_rows(provider, [entry], load_config):
+        return None
+    pconfig = PROVIDER_REGISTRY[provider]
+    stored = entry.base_url or pconfig.inference_base_url
+    url = KEY_ROUTED_BASE_URL_RESOLVERS[provider](entry.access_token, stored, provider_env_base_url(pconfig))
+    return url if url.rstrip("/") != stored.rstrip("/") else None
 
 
 def _normalize_lmstudio_runtime_base_url(base_url: str) -> str:

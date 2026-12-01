@@ -102,3 +102,37 @@ def test_env_seeded_kimi_key_keeps_the_configured_model_proxy(
 
     runtime = resolve_runtime_provider(requested=provider)
     assert (runtime["api_key"], runtime["base_url"].rstrip("/")) == ("sk-kimi-test", expected)
+
+
+def test_zai_multi_key_pool_load_never_probes(hermes_home, monkeypatch):
+    """Pool load runs several times per turn: it must not send billed probe POSTs. A request
+    detects its row's endpoint once and saves it; each key keeps its own cached detection."""
+    import hermes_cli.auth_zai_kimi as zai_kimi
+    from agent.credential_pool import load_pool
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    monkeypatch.setattr(zai_kimi, "_zai_probe_failed_until", {})
+    posts = []
+    monkeypatch.setattr(zai_kimi.httpx, "post", lambda url, **_kw: posts.append(url) or _Resp(
+        200 if url.startswith("https://api.z.ai/api/coding/") else 429))
+    detections = []
+    monkeypatch.setattr("hermes_cli.auth.detect_zai_endpoint",
+                        lambda key, **kw: detections.append(key) or zai_kimi.detect_zai_endpoint(key, **kw))
+    generic, coding = "https://api.z.ai/api/paas/v4", "https://api.z.ai/api/coding/paas/v4"
+    rows = [{"id": f"row{i}", "label": f"k{i}", "auth_type": "api_key", "priority": i, "source": "manual",
+             "access_token": key, "base_url": generic} for i, key in enumerate(("id.keyA", "id.keyB"))]
+    (hermes_home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"zai": rows}}), encoding="utf-8")
+    (hermes_home / "config.yaml").write_text(json.dumps({"model": {"provider": "zai"}}), encoding="utf-8")
+
+    for _ in range(3):
+        assert [e.base_url for e in load_pool("zai").entries()] == [generic, generic]
+    assert posts == []
+
+    assert resolve_runtime_provider(requested="zai")["base_url"].rstrip("/") == coding
+    assert detections == ["id.keyA"]
+    stored = json.loads((hermes_home / "auth.json").read_text(encoding="utf-8"))["credential_pool"]["zai"]
+    assert [row["base_url"] for row in stored] == [coding, generic]
+    for key in ("id.keyB", "id.keyA", "id.keyB", "id.keyA"):
+        assert zai_kimi._resolve_zai_base_url(key, generic, "") == coding
+    assert [e.base_url for e in load_pool("zai").entries()] == [coding, coding]
+    assert resolve_runtime_provider(requested="zai")["base_url"].rstrip("/") == coding
+    assert detections == ["id.keyA", "id.keyB"]  # each key detected once, then served from its own cache
