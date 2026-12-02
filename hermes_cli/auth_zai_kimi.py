@@ -25,6 +25,8 @@ _zai_probe_failed_until: dict[str, float] = {}
 # Detection runs on the request path, so it gets one total budget across all endpoints and models; an
 # endpoint that has not answered by then is no verdict and the request keeps its stored URL.
 _ZAI_DETECTION_BUDGET_SECONDS = 4.0
+# Longest a provisional pick is held before its re-probe (see ``_zai_provisional_entry``).
+_ZAI_PROVISIONAL_MAX_SECONDS = 3600
 # One detection per key at a time, process-wide: concurrent requests with the same key use its
 # stored URL instead of each sending the full set of billed probes.
 _zai_detection_locks: dict[str, threading.Lock] = {}
@@ -95,41 +97,57 @@ def _zai_probe_is_transient(resp) -> bool:
     return resp.status_code == 429 and _zai_error_code(resp) != "1113"
 
 
+def _probe_zai_model(api_key: str, endpoint: tuple, model: str, timeout: float, deadline: float) -> tuple[bool, bool]:
+    """``(ok, transient)`` for one candidate model on *endpoint*; ``transient`` means no verdict on
+    the key (throttle, 5xx, timeout, deadline)."""
+    ep_id, base_url = endpoint[0], endpoint[1]
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False, True
+    try:
+        resp = httpx.post(
+            f"{base_url}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={"model": model, "stream": False, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]},
+            timeout=min(timeout, remaining),
+        )
+    except httpx.HTTPError as exc:  # timeout, refused, reset: no verdict on the key
+        logger.debug("Z.AI endpoint probe: %s model=%s failed: %s", ep_id, model, exc)
+        return False, True
+    logger.debug("Z.AI endpoint probe: %s (%s) model=%s returned %s", ep_id, base_url, model, resp.status_code)
+    if resp.status_code == 200:
+        return True, False
+    return False, _zai_probe_is_transient(resp)
+
+
 def _probe_single_zai_endpoint(api_key: str, endpoint: tuple, timeout: float,
                                deadline: float = float("inf")) -> tuple[Optional[dict[str, str]], bool]:
-    """Probe one Z.AI endpoint, trying its candidate models in order until *deadline* (monotonic):
-    ``(winner or None, transient)``, where ``transient`` means some attempt failed without a verdict
-    on the key (throttle, 5xx, timeout, deadline)."""
+    """Probe one Z.AI endpoint's candidate models until *deadline* (monotonic): ``(winner or None,
+    transient)``, the winner naming the first candidate (in order) that answered 200.
+
+    The first candidate goes alone, since current keys take it; the rest go out together. One at a
+    time, an older plan's model (last in the list) took six round trips and on a slow link missed
+    the detection budget, leaving the key on the wallet-billed generic endpoint."""
+    from concurrent.futures import ThreadPoolExecutor
     ep_id, base_url, probe_models, label = endpoint
-    transient = False
-    for model in probe_models:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None, True
-        try:
-            resp = httpx.post(
-                f"{base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"model": model, "stream": False, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]},
-                timeout=min(timeout, remaining),
-            )
-            if resp.status_code == 200:
-                logger.debug("Z.AI endpoint probe: %s (%s) model=%s OK", ep_id, base_url, model)
-                return {"id": ep_id, "base_url": base_url, "model": model, "label": label}, False
-            transient = transient or _zai_probe_is_transient(resp)
-            logger.debug("Z.AI endpoint probe: %s model=%s returned %s", ep_id, model, resp.status_code)
-        except Exception as exc:
-            transient = True
-            logger.debug("Z.AI endpoint probe: %s model=%s failed: %s", ep_id, model, exc)
-    return None, transient
+    results = [_probe_zai_model(api_key, endpoint, probe_models[0], timeout, deadline)]
+    if not results[0][0] and len(probe_models) > 1:
+        rest = probe_models[1:]
+        with ThreadPoolExecutor(max_workers=len(rest)) as pool:  # each call is bounded by *deadline*
+            results += pool.map(lambda model: _probe_zai_model(api_key, endpoint, model, timeout, deadline), rest)
+    for model, (ok, _transient) in zip(probe_models, results):
+        if ok:
+            return {"id": ep_id, "base_url": base_url, "model": model, "label": label}, False
+    return None, any(transient for _ok, transient in results)
 
 
 def detect_zai_endpoint(api_key: str, timeout: float = 8.0,
                         budget: float = _ZAI_DETECTION_BUDGET_SECONDS) -> Optional[dict[str, str]]:
     """Probe z.ai endpoints in parallel; first working one in ZAI_ENDPOINTS priority order, or None.
-    The winner carries ``provisional`` when a higher-priority probe ended without a verdict. None
-    too when *budget* seconds pass before a higher-priority probe answers: a blackholed endpoint
-    otherwise held the request for every candidate model's *timeout* in turn."""
+    The winner carries ``provisional`` when a higher-priority probe ended without a verdict. When
+    *budget* seconds pass first (a blackholed endpoint otherwise held the request for every candidate
+    model's *timeout*), the unanswered probes count as no verdict: the best answered endpoint is
+    returned as provisional, and None only when none answered."""
     from concurrent.futures import ThreadPoolExecutor, as_completed
     deadline = time.monotonic() + budget
     # No `with`: it would join ALL probes on exit, defeating the early return below.
@@ -138,7 +156,7 @@ def detect_zai_endpoint(api_key: str, timeout: float = 8.0,
         futures = {pool.submit(_probe_single_zai_endpoint, api_key, ep, timeout, deadline): ep[0] for ep in ZAI_ENDPOINTS}
         by_id = {ep_id: f for f, ep_id in futures.items()}
 
-        def _first_ready() -> Optional[dict[str, str]]:
+        def _first_ready(budget_spent: bool) -> Optional[dict[str, str]]:
             # Walk endpoints in PRIORITY order and read each finished probe's own result: a probe
             # can be done before as_completed hands it back, and skipping it let a lower-priority
             # success win the race.
@@ -146,7 +164,10 @@ def detect_zai_endpoint(api_key: str, timeout: float = 8.0,
             for ep in ZAI_ENDPOINTS:
                 future = by_id[ep[0]]
                 if not future.done():
-                    return None  # a higher-priority probe is still in flight
+                    if not budget_spent:
+                        return None  # a higher-priority probe is still in flight
+                    provisional = True  # out of time: no verdict from this endpoint
+                    continue
                 winner, transient = future.result() if future.exception() is None else (None, True)
                 if winner is not None:
                     return {**winner, "provisional": "1"} if provisional else winner
@@ -155,11 +176,12 @@ def detect_zai_endpoint(api_key: str, timeout: float = 8.0,
 
         try:
             for _ in as_completed(futures, timeout=budget):
-                winner = _first_ready()
+                winner = _first_ready(budget_spent=False)
                 if winner is not None:
                     return winner
         except TimeoutError:
-            logger.debug("Z.AI endpoint probe: no answer within %.1fs", budget)
+            logger.debug("Z.AI endpoint probe: not every endpoint answered within %.1fs", budget)
+            return _first_ready(budget_spent=True)
         return None
     finally:
         pool.shutdown(wait=False)
@@ -262,9 +284,12 @@ def _zai_cached_resolution(key_hash: str, default_url: str) -> tuple[str, bool]:
     """``(url, settled)`` from this key's cached detection: *settled* means no probe is due."""
     from hermes_cli.auth import _load_auth_store, _load_provider_state
     state = _load_provider_state(_load_auth_store(), "zai") or {}
-    cached = _cached_zai_detection(state, key_hash)
-    known = cached["base_url"] if cached else ""
-    if known and (cached.get("probe_order") == _ZAI_PROBE_ORDER or str(cached.get("endpoint_id", "")).startswith("coding-")
+    cached = _cached_zai_detection(state, key_hash) or {}
+    known = cached.get("base_url", "")
+    # A provisional pick (``recheck_after``) is settled only until then, Coding Plan ones too: a
+    # higher-priority endpoint that gave no verdict in time may answer on the next detection.
+    legacy_coding = str(cached.get("endpoint_id", "")).startswith("coding-") and "recheck_after" not in cached
+    if known and (cached.get("probe_order") == _ZAI_PROBE_ORDER or legacy_coding
                   or _zai_timestamp(cached.get("recheck_after")) > time.time()):
         logger.debug("Z.AI: using cached endpoint %s", known)
         return known, True
@@ -275,8 +300,9 @@ def _zai_cached_resolution(key_hash: str, default_url: str) -> tuple[str, bool]:
 
 
 def _detect_and_save_zai_base_url(api_key: str, key_hash: str, fallback: str) -> str:
-    """Probe this key's endpoints (bounded by ``_ZAI_DETECTION_BUDGET_SECONDS``) and cache the verdict;
-    no verdict in time is cached as a failure, so the next process does not wait on it again."""
+    """Probe this key's endpoints (bounded by ``_ZAI_DETECTION_BUDGET_SECONDS``) and cache the verdict.
+    An answer from no endpoint is cached as a failure, so the next process does not wait on it again;
+    an answer cut short by the budget is cached as provisional, to be re-probed later."""
     from hermes_cli.auth import detect_zai_endpoint
     detected = detect_zai_endpoint(api_key)
     if not (detected and detected.get("base_url")):
@@ -291,14 +317,23 @@ def _detect_and_save_zai_base_url(api_key: str, key_hash: str, fallback: str) ->
         "model": detected.get("model", ""), "label": detected.get("label", ""),
         "key_hash": key_hash, "probe_order": _ZAI_PROBE_ORDER,
     }
-    if detected.get("provisional"):
-        # A Coding Plan probe was throttled or down: a generic winner is wallet-billed, so it is
-        # held only until the next re-probe instead of for good.
-        del detected_endpoint["probe_order"]
-        detected_endpoint["recheck_after"] = time.time() + _ZAI_PROBE_FAILURE_TTL_SECONDS
-    _save_zai_detection(key_hash, lambda _entry: detected_endpoint)
+    # A higher-priority probe was throttled, down or out of time: the winner (a wallet-billed generic,
+    # or China Coding Plan over Global) is held only until a re-probe instead of for good.
+    provisional = bool(detected.get("provisional"))
+    _save_zai_detection(key_hash, lambda entry: _zai_provisional_entry(entry, detected_endpoint) if provisional else detected_endpoint)
     logger.info("Z.AI: auto-detected endpoint %s (%s)", detected["label"], detected["base_url"])
     return detected["base_url"]
+
+
+def _zai_provisional_entry(previous: dict, detected_endpoint: dict) -> dict:
+    """*detected_endpoint* held until its re-probe. The wait doubles (up to
+    ``_ZAI_PROVISIONAL_MAX_SECONDS``) each time the re-probe ends at the same pick, so a key whose
+    higher-priority endpoint stays unreachable is not re-probed on the request path every few minutes."""
+    same = previous.get("endpoint_id") == detected_endpoint["endpoint_id"] and "recheck_after" in previous
+    window = _zai_timestamp(previous.get("recheck_window")) * 2 if same else 0.0
+    window = min(max(window, _ZAI_PROBE_FAILURE_TTL_SECONDS), _ZAI_PROVISIONAL_MAX_SECONDS)
+    held = {k: v for k, v in detected_endpoint.items() if k != "probe_order"}  # no probe_order: not settled for good
+    return {**held, "recheck_after": time.time() + window, "recheck_window": window}
 
 
 # Providers whose endpoint follows from the key: ``(api_key, registry_default, env_override) -> base_url``.
@@ -345,18 +380,29 @@ def _key_routed_rows(provider: str, entries: list, load_config: Callable[[], Opt
     Kimi rows written before key routing existed, or by ``hermes auth add``, keep Moonshot's URL
     forever, and ``sk-kimi-`` keys 401 there (#5908). A Z.AI row stored at the registry default or a
     generic endpoint may be a fallback picked while the Coding Plan endpoint was down. A Coding Plan
-    pick is a verdict and is kept. Any other stored URL is the user's choice and stays, and so does
-    the default while ``model.base_url`` routes it.
+    pick is a verdict and is kept, unless its key's detection is provisional (a higher-priority
+    endpoint gave no verdict in time). Any other stored URL is the user's choice and stays, and so
+    does the default while ``model.base_url`` routes it.
     """
     from hermes_cli.auth import PROVIDER_REGISTRY
     pconfig = PROVIDER_REGISTRY.get(provider)
     if pconfig is None or provider not in KEY_ROUTED_BASE_URL_RESOLVERS:
         return []
     routed = {"", pconfig.inference_base_url.rstrip("/")}
+    coding = {ep[1].rstrip("/") for ep in ZAI_ENDPOINTS if ep[0].startswith("coding-")} if provider == "zai" else set()
     if provider == "zai":
-        routed |= {ep[1].rstrip("/") for ep in ZAI_ENDPOINTS if not ep[0].startswith("coding-")}
-    stale = [e for e in entries if e.access_token and str(e.base_url or "").rstrip("/") in routed]
+        routed |= {ep[1].rstrip("/") for ep in ZAI_ENDPOINTS} - coding
+    keyed = [e for e in entries if e.access_token]
+    provisional = _zai_provisional_key_hashes() if any(str(e.base_url or "").rstrip("/") in coding for e in keyed) else set()
+    stale = [e for e in keyed if str(e.base_url or "").rstrip("/") in routed or _zai_key_hash(e.access_token) in provisional]
     return [] if not stale or configured_model_base_url(provider, load_config) else stale
+
+
+def _zai_provisional_key_hashes() -> set[str]:
+    """Hashes of the keys whose cached Z.AI pick is provisional: a later detection may move them."""
+    from hermes_cli.auth import _load_auth_store, _load_provider_state
+    state = _load_provider_state(_load_auth_store(), "zai") or {}
+    return {key_hash for key_hash, entry in _zai_detections(state).items() if "recheck_after" in entry}
 
 
 def repair_key_routed_pool_base_urls(provider: str, entries: list, load_config: Callable[[], Optional[dict]]) -> None:

@@ -207,6 +207,58 @@ def test_zai_detection_on_the_request_path_is_bounded_and_single_flight(hermes_h
         server.shutdown()
 
 
+def test_zai_budget_cut_keeps_the_coding_plan_endpoint_that_answered(hermes_home, monkeypatch):
+    """A China Coding Plan key while api.z.ai's Coding Plan endpoint accepts but never answers: the
+    detection budget runs out on that probe, but bigmodel.cn's Coding Plan endpoint already answered,
+    so the request goes there (not the wallet-billed generic default), as a provisional pick a later
+    detection moves to Global once Global answers."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import httpx
+    import hermes_cli.auth_zai_kimi as zai_kimi
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    release, global_up = threading.Event(), threading.Event()
+
+    class _ZaiStub(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # quiet: the test asserts on routing
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            on_global = self.path.startswith("/api.z.ai/api/coding/")
+            if on_global and not global_up.is_set():
+                release.wait(60)  # blackholed: connects, never answers
+                return
+            ok = on_global or self.path.startswith("/open.bigmodel.cn/api/coding/")
+            body = b'{"choices": []}' if ok else b'{"error": {"code": "1113"}}'
+            self.send_response(200 if ok else 429)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ZaiStub)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stub = f"http://127.0.0.1:{server.server_address[1]}/"
+    real_post = httpx.post
+    monkeypatch.setattr(zai_kimi.httpx, "post", lambda url, **kw: real_post(stub + url.split("://", 1)[1], **kw))
+    monkeypatch.setattr(zai_kimi, "_zai_probe_failed_until", {})
+    coding_cn, coding_global = "https://open.bigmodel.cn/api/coding/paas/v4", "https://api.z.ai/api/coding/paas/v4"
+    (hermes_home / "config.yaml").write_text(json.dumps({"model": {"provider": "zai"}}), encoding="utf-8")
+    monkeypatch.setenv("GLM_API_KEY", "id.chinaplan")
+    try:
+        assert resolve_runtime_provider(requested="zai")["base_url"].rstrip("/") == coding_cn
+        assert resolve_runtime_provider(requested="zai")["base_url"].rstrip("/") == coding_cn  # held: no re-probe
+
+        global_up.set()
+        later = zai_kimi.time.time() + zai_kimi._ZAI_PROBE_FAILURE_TTL_SECONDS + 1
+        monkeypatch.setattr(zai_kimi.time, "time", lambda: later)
+        assert resolve_runtime_provider(requested="zai")["base_url"].rstrip("/") == coding_global
+    finally:
+        release.set()
+        server.shutdown()
+
+
 def test_zai_row_a_request_uses_is_detected_once_and_saved(hermes_home, monkeypatch):
     """Whichever row serves a request is detected: the pick, a rotation target, the auxiliary client's
     pick, an env-seeded key. Pool load, env seeding included, sends no request."""
