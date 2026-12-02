@@ -45,7 +45,7 @@ def test_finished_higher_priority_probe_wins_when_yielded_last(zai_home, monkeyp
     import concurrent.futures as cf
     from hermes_cli.auth import detect_zai_endpoint
 
-    def lowest_priority_first(futures):
+    def lowest_priority_first(futures, timeout=None):
         cf.wait(futures)
         return reversed(list(futures))
 

@@ -124,10 +124,16 @@ def test_zai_multi_key_pool_load_never_probes(hermes_home, monkeypatch):
     corrupt = {"zai": {"detected_endpoint": {"key_hash": ["x"], "base_url": coding}}}
     store = {"version": 1, "credential_pool": {"zai": rows}, "providers": corrupt}
     (hermes_home / "auth.json").write_text(json.dumps(store), encoding="utf-8")
-    (hermes_home / "config.yaml").write_text(json.dumps({"model": {"provider": "zai"}}), encoding="utf-8")
+    config = {"model": {"provider": "zai"}, "auxiliary": {"compression": {"provider": "zai", "model": "glm-5"}}}
+    (hermes_home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
 
     for _ in range(3):
         assert [e.base_url for e in load_pool("zai").entries()] == [generic, generic]
+    # Surfaces that only report on a runtime (gateway readiness, doctor's aux check) read the cache too.
+    from hermes_cli.doctor_config import _validate_auxiliary_config
+    from hermes_cli.runtime_readiness import check_runtime_readiness
+    assert check_runtime_readiness("zai")["ok"] is True
+    _validate_auxiliary_config(str(hermes_home / "config.yaml"), [])
     assert posts == []
 
     assert resolve_runtime_provider(requested="zai")["base_url"].rstrip("/") == coding
@@ -139,6 +145,66 @@ def test_zai_multi_key_pool_load_never_probes(hermes_home, monkeypatch):
     assert [e.base_url for e in load_pool("zai").entries()] == [coding, coding]
     assert resolve_runtime_provider(requested="zai")["base_url"].rstrip("/") == coding
     assert detections == ["id.keyA", "id.keyB"]  # each key detected once, then served from its own cache
+
+
+def test_zai_detection_on_the_request_path_is_bounded_and_single_flight(hermes_home, monkeypatch):
+    """A pay-as-you-go key while the China Coding Plan endpoint accepts but never answers: concurrent
+    requests do not each wait out every model's probe timeout or each send the full probe set, and
+    the unanswered detection is cached so the next process does not stall on it again."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import httpx
+    import hermes_cli.auth_zai_kimi as zai_kimi
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    hits, release = [], threading.Event()
+
+    class _ZaiStub(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # quiet: the test asserts on hits
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("content-length") or 0))
+            hits.append(self.path)
+            if self.path.startswith("/open.bigmodel.cn/api/coding/"):
+                release.wait(60)  # blackholed: connects, never answers
+                return
+            body = b'{"error": {"code": "1113"}}' if "/coding/" in self.path else b'{"choices": []}'
+            self.send_response(429 if "/coding/" in self.path else 200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ZaiStub)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stub = f"http://127.0.0.1:{server.server_address[1]}/"
+    real_post = httpx.post
+    monkeypatch.setattr(zai_kimi.httpx, "post", lambda url, **kw: real_post(stub + url.split("://", 1)[1], **kw))
+    monkeypatch.setattr(zai_kimi, "_zai_probe_failed_until", {})
+    generic = "https://api.z.ai/api/paas/v4"
+    row = {"id": "row0", "label": "paygo", "auth_type": "api_key", "priority": 0, "source": "manual",
+           "access_token": "id.paygo", "base_url": generic}
+    (hermes_home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"zai": [row]}}), encoding="utf-8")
+    (hermes_home / "config.yaml").write_text(json.dumps({"model": {"provider": "zai"}}), encoding="utf-8")
+    urls = []
+    try:
+        requests = [threading.Thread(target=lambda: urls.append(resolve_runtime_provider(requested="zai")["base_url"]),
+                                     daemon=True) for _ in range(4)]
+        started = time.monotonic()
+        for request in requests:
+            request.start()
+        for request in requests:
+            request.join(timeout=max(0.0, started + 10 - time.monotonic()))
+        assert time.monotonic() - started < 10 and [u.rstrip("/") for u in urls] == [generic] * 4
+        assert len(hits) <= sum(len(ep[2]) for ep in zai_kimi.ZAI_ENDPOINTS)  # one detection's probes at most
+        sent = len(hits)
+        monkeypatch.setattr(zai_kimi, "_zai_probe_failed_until", {})  # a new process
+        assert resolve_runtime_provider(requested="zai")["base_url"].rstrip("/") == generic
+        assert len(hits) == sent
+    finally:
+        release.set()
+        server.shutdown()
 
 
 def test_zai_row_a_request_uses_is_detected_once_and_saved(hermes_home, monkeypatch):
