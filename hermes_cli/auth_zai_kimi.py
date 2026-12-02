@@ -14,8 +14,9 @@ from hermes_cli.auth_constants import httpx
 
 logger = logging.getLogger("hermes_cli.auth")
 
-# In-process negative cache for Z.AI endpoint detection, keyed by key hash: a failed probe is not
-# retried for this long (a success persists to auth.json instead).
+# Negative cache for Z.AI endpoint detection, keyed by key hash: a failed probe is not retried for
+# this long. It is kept in memory and in the key's auth.json detection entry (``failed_until``), so
+# a new process (cron run, CLI session, gateway restart) does not re-send the failing probes.
 _ZAI_PROBE_FAILURE_TTL_SECONDS = 300
 _zai_probe_failed_until: dict[str, float] = {}
 
@@ -136,18 +137,49 @@ def _zai_key_hash(api_key: str) -> str:
 def _zai_detections(state: dict) -> dict:
     """Z.AI detection results by key hash. Each key has its own slot: a single shared slot made a
     multi-key pool's keys evict each other and re-probe on every resolve. ``detected_endpoint`` is
-    the single slot older installs wrote; it is read as its key's entry."""
+    the single slot older installs wrote; it is read as its key's entry. The file is user-editable,
+    so a malformed entry is read as absent."""
     per_key = state.get("detected_endpoints")
-    detections = dict(per_key) if isinstance(per_key, dict) else {}
+    detections = {h: e for h, e in per_key.items() if isinstance(h, str) and isinstance(e, dict)} if isinstance(per_key, dict) else {}
     legacy = state.get("detected_endpoint")
-    if isinstance(legacy, dict) and legacy.get("key_hash"):
+    if isinstance(legacy, dict) and isinstance(legacy.get("key_hash"), str) and legacy["key_hash"]:
         detections.setdefault(legacy["key_hash"], legacy)
     return detections
 
 
 def _cached_zai_detection(state: dict, key_hash: str) -> Optional[dict]:
     cached = _zai_detections(state).get(key_hash)
-    return cached if isinstance(cached, dict) and cached.get("base_url") else None
+    return cached if cached and isinstance(cached.get("base_url"), str) and cached["base_url"] else None
+
+
+def _zai_probe_failed_recently(state: dict, key_hash: str) -> bool:
+    """A probe of this key failed on every endpoint within ``_ZAI_PROBE_FAILURE_TTL_SECONDS``, in this
+    process or (per auth.json) in another one."""
+    persisted = _zai_timestamp((_zai_detections(state).get(key_hash) or {}).get("failed_until"))
+    return max(_zai_probe_failed_until.get(key_hash, 0.0), persisted) > time.time()
+
+
+def _zai_timestamp(value) -> float:
+    """A cached ``recheck_after`` / ``failed_until``; a malformed one is read as unset."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
+
+
+def _save_zai_detection(key_hash: str, update: Callable[[dict], dict]) -> None:
+    """Replace this key's detection entry with ``update(current_entry)`` under the auth-store lock.
+    A failed write must not break resolution; worst case the next process probes again."""
+    from hermes_cli.auth import _auth_store_lock, _load_auth_store, _load_provider_state, _save_auth_store, _store_provider_state
+    try:
+        with _auth_store_lock():
+            auth_store = _load_auth_store()  # reload under lock to avoid overwriting concurrent changes
+            state = _load_provider_state(auth_store, "zai") or {}
+            detections = _zai_detections(state)
+            state["detected_endpoints"] = {**detections, key_hash: update(detections.get(key_hash) or {})}
+            state.pop("detected_endpoint", None)  # migrated into detected_endpoints above
+            # set_active=False: runs on the request path; must not flip the active provider.
+            _store_provider_state(auth_store, "zai", state, set_active=False)
+            _save_auth_store(auth_store)
+    except Exception as exc:  # health: allow BLE001 -- the cache is an optimisation; resolution goes on
+        logger.warning("Z.AI: could not persist endpoint detection (%s); will re-probe next start", exc)
 
 
 def _cached_zai_base_url(api_key: str, default_url: str, env_override: str) -> str:
@@ -167,7 +199,7 @@ def _resolve_zai_base_url(api_key: str, default_url: str, env_override: str) -> 
     The detected endpoint is cached in provider state (auth.json) under a hash of the API key so
     subsequent starts skip the probe.
     """
-    from hermes_cli.auth import _auth_store_lock, _load_auth_store, _load_provider_state, _save_auth_store, _store_provider_state, detect_zai_endpoint
+    from hermes_cli.auth import _load_auth_store, _load_provider_state, detect_zai_endpoint
     if env_override:
         return env_override
     # No key -> don't probe (N×M 401s); auxiliary-client auto-detection hits this for everyone.
@@ -175,24 +207,27 @@ def _resolve_zai_base_url(api_key: str, default_url: str, env_override: str) -> 
         return default_url
 
     key_hash = _zai_key_hash(api_key)
-    cached = _cached_zai_detection(_load_provider_state(_load_auth_store(), "zai") or {}, key_hash)
+    state = _load_provider_state(_load_auth_store(), "zai") or {}
+    cached = _cached_zai_detection(state, key_hash)
     known = cached["base_url"] if cached else ""
     if known and (cached.get("probe_order") == _ZAI_PROBE_ORDER or str(cached.get("endpoint_id", "")).startswith("coding-")
-                  or float(cached.get("recheck_after") or 0) > time.time()):
+                  or _zai_timestamp(cached.get("recheck_after")) > time.time()):
         logger.debug("Z.AI: using cached endpoint %s", known)
         return known
     # A stale generic pick still beats the registry default while its re-probe fails.
     fallback = known or default_url
     # Only a success is persisted, so a failing key (429/401 on every endpoint) would re-run the
     # four chat-completion probes on every credential-pool load — dozens of times per picker open.
-    if _zai_probe_failed_until.get(key_hash, 0.0) > time.time():
+    if _zai_probe_failed_recently(state, key_hash):
         return fallback
 
     # Probe — may take up to ~8s per endpoint.
     detected = detect_zai_endpoint(api_key)
     if not (detected and detected.get("base_url")):
         logger.debug("Z.AI: probe failed, falling back to %s", fallback)
-        _zai_probe_failed_until[key_hash] = time.time() + _ZAI_PROBE_FAILURE_TTL_SECONDS
+        failed_until = time.time() + _ZAI_PROBE_FAILURE_TTL_SECONDS
+        _zai_probe_failed_until[key_hash] = failed_until
+        _save_zai_detection(key_hash, lambda entry: {**entry, "key_hash": key_hash, "failed_until": failed_until})
         return fallback
 
     detected_endpoint = {
@@ -205,30 +240,19 @@ def _resolve_zai_base_url(api_key: str, default_url: str, env_override: str) -> 
         # held only until the next re-probe instead of for good.
         del detected_endpoint["probe_order"]
         detected_endpoint["recheck_after"] = time.time() + _ZAI_PROBE_FAILURE_TTL_SECONDS
-    # Persist failure must not break resolution; worst case the next start re-probes.
-    try:
-        with _auth_store_lock():
-            auth_store = _load_auth_store()  # reload under lock to avoid overwriting concurrent changes
-            state_under_lock = _load_provider_state(auth_store, "zai") or {}
-            state_under_lock["detected_endpoints"] = {**_zai_detections(state_under_lock), key_hash: detected_endpoint}
-            state_under_lock.pop("detected_endpoint", None)  # migrated into detected_endpoints above
-            # set_active=False: runs from credential-pool env seeding; must not flip active provider.
-            _store_provider_state(auth_store, "zai", state_under_lock, set_active=False)
-            _save_auth_store(auth_store)
-    except Exception as exc:
-        logger.warning("Z.AI: could not persist detected endpoint (%s); will re-probe next start", exc)
+    _save_zai_detection(key_hash, lambda _entry: detected_endpoint)
     logger.info("Z.AI: auto-detected endpoint %s (%s)", detected["label"], detected["base_url"])
     return detected["base_url"]
 
 
 # Providers whose endpoint follows from the key: ``(api_key, registry_default, env_override) -> base_url``.
-# Every path that stores a key (env seeding, ``hermes auth add``) routes it through this table.
+# ``hermes auth add`` and the request path (``detect_key_routed_base_url``) route a key through this table.
 KEY_ROUTED_BASE_URL_RESOLVERS = {
     "kimi-coding": _resolve_kimi_base_url,
     "kimi-coding-cn": _resolve_kimi_base_url,
     "zai": _resolve_zai_base_url,
 }
-# The same answers without a network request: what pool load may apply.
+# The same answers without a network request: what pool load (env seeding, row repair) may apply.
 _CACHED_KEY_ROUTED_BASE_URL_RESOLVERS = {**KEY_ROUTED_BASE_URL_RESOLVERS, "zai": _cached_zai_base_url}
 
 
@@ -247,11 +271,13 @@ def configured_model_base_url(provider: str, load_config: Callable[[], Optional[
 
 def env_key_base_url_resolver(provider: str, load_config: Callable[[], Optional[dict]]) -> Optional[Callable]:
     """The resolver env seeding routes *provider*'s keys through, or None to keep the registry default.
+    It never probes: env seeding runs inside every pool load, so a Z.AI env key takes only its cached
+    detection and is detected by ``detect_key_routed_base_url`` when a request uses its row.
 
     A Kimi env row (either region) left at the default is what an explicit ``model.base_url`` proxies,
     so routing it by key while one is configured would bypass the proxy.
     """
-    resolve = KEY_ROUTED_BASE_URL_RESOLVERS.get(provider)
+    resolve = _CACHED_KEY_ROUTED_BASE_URL_RESOLVERS.get(provider)
     if resolve is _resolve_kimi_base_url and configured_model_base_url(provider, load_config):
         return None
     return resolve

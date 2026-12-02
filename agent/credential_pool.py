@@ -1041,10 +1041,6 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         with self._lock:
             return list(self._entries)
 
-    def save_base_url(self, entry: PooledCredential, base_url: str) -> PooledCredential:
-        """*entry* moved to *base_url*, saved to its row."""
-        return self._adopt(entry, base_url=base_url)
-
     def _is_sole_credential(self) -> bool:
         """DEAD entries never re-enter rotation, so <=1 non-DEAD entry means nothing to rotate to."""
         return sum(1 for e in self._entries if e.last_status != STATUS_DEAD) <= 1
@@ -2092,7 +2088,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         token refresh runs outside the pool lock."""
         with self._lock:
             plan = self._mark_failed_entry(**failure)
-        return None if plan is None else self._rotate_to(*plan)
+        # The retry's row is sent to the endpoint its key works on (``_key_routed``), outside the lock.
+        return None if plan is None else self._key_routed(self._rotate_to(*plan))
 
     def _mark_failed_entry(
         self,

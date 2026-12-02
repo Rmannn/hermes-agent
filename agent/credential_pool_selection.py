@@ -267,7 +267,23 @@ class CredentialPoolSelectionMixin:
                 entry, _ = self._select_under_lock(model=model, endpoint_url=endpoint_url)
         if entry is not None:
             self._unmatched_rotation_streak = 0
-        return entry
+        return self._key_routed(entry)
+
+    def save_base_url(self, entry: PooledCredential, base_url: str) -> PooledCredential:
+        """*entry* moved to *base_url*, saved to its row."""
+        return self._adopt(entry, base_url=base_url)
+
+    def _key_routed(self, entry: Optional[PooledCredential]) -> Optional[PooledCredential]:
+        """*entry*, which a request is about to use, at the endpoint its key works on. Pool load applies
+        only cached detections (it must send no request), so a Z.AI row at a generic endpoint is
+        detected here, on the row actually used (a pick, a ``commit``, a rotation target), and saved.
+        Runs outside the pool lock: a probe can take seconds."""
+        if entry is None:
+            return None
+        from agent.credential_pool import _load_config_safe
+        from hermes_cli.auth_zai_kimi import detect_key_routed_base_url
+        routed_url = detect_key_routed_base_url(self.provider, entry, _load_config_safe)
+        return self.save_base_url(entry, routed_url) if routed_url else entry
 
     def _select_under_lock(
         self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None,
@@ -422,7 +438,8 @@ class CredentialPoolSelectionMixin:
             if entry is None:
                 return None
             self._last_no_entries_log_at = None
-            return self._record_pick(entry, available)
+            entry = self._record_pick(entry, available)
+        return self._key_routed(entry)
 
     def peek(self, *, model: Optional[str] = None, endpoint_url: Optional[str] = None) -> Optional[PooledCredential]:
         from agent.credential_pool import credential_pool_entry_serves_endpoint

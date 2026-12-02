@@ -120,7 +120,10 @@ def test_zai_multi_key_pool_load_never_probes(hermes_home, monkeypatch):
     generic, coding = "https://api.z.ai/api/paas/v4", "https://api.z.ai/api/coding/paas/v4"
     rows = [{"id": f"row{i}", "label": f"k{i}", "auth_type": "api_key", "priority": i, "source": "manual",
              "access_token": key, "base_url": generic} for i, key in enumerate(("id.keyA", "id.keyB"))]
-    (hermes_home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"zai": rows}}), encoding="utf-8")
+    # A hand-edited legacy slot whose key hash is no string is read as absent, not a crash.
+    corrupt = {"zai": {"detected_endpoint": {"key_hash": ["x"], "base_url": coding}}}
+    store = {"version": 1, "credential_pool": {"zai": rows}, "providers": corrupt}
+    (hermes_home / "auth.json").write_text(json.dumps(store), encoding="utf-8")
     (hermes_home / "config.yaml").write_text(json.dumps({"model": {"provider": "zai"}}), encoding="utf-8")
 
     for _ in range(3):
@@ -136,3 +139,40 @@ def test_zai_multi_key_pool_load_never_probes(hermes_home, monkeypatch):
     assert [e.base_url for e in load_pool("zai").entries()] == [coding, coding]
     assert resolve_runtime_provider(requested="zai")["base_url"].rstrip("/") == coding
     assert detections == ["id.keyA", "id.keyB"]  # each key detected once, then served from its own cache
+
+
+def test_zai_row_a_request_uses_is_detected_once_and_saved(hermes_home, monkeypatch):
+    """Whichever row serves a request is detected: the pick, a rotation target, the auxiliary client's
+    pick, an env-seeded key. Pool load, env seeding included, sends no request."""
+    import hermes_cli.auth_zai_kimi as zai_kimi
+    from agent.auxiliary_client import _pool_runtime_base_url, _select_pool_entry
+    from agent.credential_pool import load_pool
+    monkeypatch.setattr(zai_kimi, "_zai_probe_failed_until", {})
+    posts = []
+    monkeypatch.setattr(zai_kimi.httpx, "post", lambda url, **_kw: posts.append(url) or _Resp(
+        200 if url.startswith("https://api.z.ai/api/coding/") else 429))
+    detections = []
+    monkeypatch.setattr("hermes_cli.auth.detect_zai_endpoint",
+                        lambda key, **kw: detections.append(key) or zai_kimi.detect_zai_endpoint(key, **kw))
+    generic, coding = "https://api.z.ai/api/paas/v4", "https://api.z.ai/api/coding/paas/v4"
+    rows = [{"id": f"row{i}", "label": f"k{i}", "auth_type": "api_key", "priority": i, "source": "manual",
+             "access_token": key, "base_url": generic} for i, key in enumerate(("id.keyA", "id.keyB"))]
+    (hermes_home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"zai": rows}}), encoding="utf-8")
+    (hermes_home / "config.yaml").write_text(json.dumps({"model": {"provider": "zai"}}), encoding="utf-8")
+    monkeypatch.setenv("GLM_API_KEY", "id.envC")
+
+    for _ in range(2):
+        assert {e.base_url for e in load_pool("zai").entries()} == {generic}
+    assert posts == []
+
+    _present, aux_entry = _select_pool_entry("zai", "glm-5")
+    assert (_pool_runtime_base_url(aux_entry).rstrip("/"), detections) == (coding, [aux_entry.access_token])
+
+    pool = load_pool("zai")
+    used = [pool.select()]
+    while (rotated := pool.mark_exhausted_and_rotate(status_code=429, api_key_hint=used[-1].access_token)) is not None:
+        used.append(rotated)
+    assert [e.access_token for e in used] == detections  # each key detected once, by its first use
+    assert sorted(detections) == ["id.envC", "id.keyA", "id.keyB"]
+    assert {e.base_url for e in used} == {coding}
+    assert {e.base_url for e in load_pool("zai").entries()} == {coding}

@@ -76,6 +76,9 @@ def test_generic_pick_cached_by_the_old_order_is_probed_again(zai_home, monkeypa
 
     assert auth.resolve_api_key_provider_credentials("zai")["base_url"] == expected
     assert auth.resolve_api_key_provider_credentials("zai")["base_url"] == expected
+    # A new process (empty in-memory negative cache) does not repeat a failed probe within its TTL.
+    monkeypatch.setattr(zai_kimi, "_zai_probe_failed_until", {})
+    assert auth.resolve_api_key_provider_credentials("zai")["base_url"] == expected
     assert len(detections) == (0 if cached_id.startswith("coding-") else 1)
 
 
